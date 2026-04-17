@@ -546,8 +546,12 @@ browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime
 		if (typedRequest.action === "getActiveTab") {
 			browser.tabs.query({active: true, currentWindow: true}).then(async (tabs) => {
 				let currentTab = tabs[0];
-				// Fallback for when currentWindow has no tabs (e.g., debugging popup in DevTools)
-				if (!currentTab || !currentTab.id) {
+				// Fallback when currentWindow has no usable tab (popup opened in its own
+				// tab for debugging/automation, or no tabs at all). Extension pages
+				// report a missing URL here unless tabs permission is broader.
+				const url = currentTab?.url;
+				const isExtensionTab = !url || url.startsWith('chrome-extension://') || url.startsWith('moz-extension://');
+				if (!currentTab || !currentTab.id || isExtensionTab) {
 					const allActiveTabs = await browser.tabs.query({active: true});
 					currentTab = allActiveTabs.find(tab =>
 						tab.id && tab.url && !tab.url.startsWith('chrome-extension://') && !tab.url.startsWith('moz-extension://')

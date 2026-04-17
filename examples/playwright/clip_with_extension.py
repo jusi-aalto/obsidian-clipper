@@ -10,7 +10,7 @@ Setup:
     playwright install chromium
     # Build the extension once:
     #   npm install && npm run build:chrome
-    # Output lands in dist/chrome_mv3/ (or similar — check your build).
+    # Output lands in dist/ (manifest.json at dist/manifest.json).
 
 Run:
     python clip_with_extension.py https://example.com/article
@@ -30,10 +30,14 @@ import argparse
 import sys
 from pathlib import Path
 
-from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
+from playwright.sync_api import (
+    sync_playwright,
+    Error as PWError,
+    TimeoutError as PWTimeout,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_EXTENSION_PATH = REPO_ROOT / "dist" / "chrome_mv3"
+DEFAULT_EXTENSION_PATH = REPO_ROOT / "dist"
 DEFAULT_PROFILE_DIR = Path.home() / ".cache" / "obsidian-clipper-playwright"
 
 
@@ -73,19 +77,36 @@ def clip_url(url: str, extension_path: Path, profile_dir: Path, headless: bool) 
         except PWTimeout:
             pass  # some sites keep polling forever; that's fine
 
-        popup = context.new_page()
-        popup.goto(f"chrome-extension://{extension_id}/popup.html")
-        popup.wait_for_selector("#clip-btn:not([disabled])", timeout=15_000)
-
-        # The popup reads the active tab. Make sure our article tab is active
-        # by focusing it just before the popup gathers content.
-        page.bring_to_front()
-        popup.bring_to_front()
+        # Open the popup in a *separate* browser window via CDP. The popup
+        # resolves the active tab via chrome.tabs.query; keeping it in its
+        # own window means the article tab stays active in its window.
+        cdp = context.new_cdp_session(page)
+        with context.expect_page(timeout=10_000) as popup_info:
+            cdp.send(
+                "Target.createTarget",
+                {
+                    "url": f"chrome-extension://{extension_id}/popup.html",
+                    "newWindow": True,
+                },
+            )
+        popup = popup_info.value
+        popup.wait_for_load_state("domcontentloaded")
+        popup.wait_for_selector("#clip-btn:visible", timeout=15_000)
+        # determineMainAction() fills the button text once settings load;
+        # clicking before then races and falls back to a clipboard URL.
+        popup.wait_for_function(
+            "() => !!document.getElementById('clip-btn')?.textContent?.trim()",
+            timeout=15_000,
+        )
 
         popup.locator("#clip-btn").click()
 
-        # Give the extension a moment to hand off to Obsidian.
-        popup.wait_for_timeout(2_000)
+        # The popup typically closes itself once the obsidian:// handoff
+        # fires. Wait briefly, tolerating early closure.
+        try:
+            popup.wait_for_event("close", timeout=5_000)
+        except (PWTimeout, PWError):
+            pass
         context.close()
 
 
